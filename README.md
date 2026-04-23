@@ -73,11 +73,14 @@ Beyond mechanical scope checking, the system supports:
 
 This model composes existing technologies:
 
+- **Agent Identity**: SPIFFE/SPIRE or traditional X.509 PKI for cryptographic agent identity
+- **Agent Authentication**: mTLS (mutual TLS) with certificate-based identity
 - **Protocol**: AAuth (IETF draft) for mission-based authorization
-- **Token Format**: Biscuit tokens for cryptographic attenuation
+- **Token Format**: Biscuit tokens for cryptographic attenuation, or JWT for simpler deployments
+- **PoA Authorization**: Cryptographically signed tokens (Biscuit/JWT) issued by PoA Authority
 - **Relationship Engine**: Zanzibar-style systems (SpiceDB, OpenFGA) for delegation graphs
 - **PKI/CA**: Standard certificate infrastructure for trust chains
-- **Cryptographic Primitives**: JWT, X.509, signature chains
+- **Cryptographic Primitives**: X.509 certificates, JWT, signature chains
 
 ## Inspiration
 

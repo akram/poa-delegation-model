@@ -230,6 +230,9 @@ fn verify_poa(token: &Biscuit, request: &Request) -> Result<(), Error> {
 
 #### 1. Issue PoA
 
+**Who calls this**: Principal (human user, service, or parent agent)
+**Authentication**: OAuth/OIDC token (for humans) or mTLS (for services/agents)
+
 ```http
 POST /api/v1/poa/issue
 Host: poa-authority.example.com
@@ -237,8 +240,8 @@ Authorization: Bearer {principal_access_token}
 Content-Type: application/json
 
 {
-  "agent_id": "agent-42@cs.example.com",
-  "agent_public_key": "-----BEGIN PUBLIC KEY-----\n...",
+  "agent_id": "spiffe://example.com/agent/cs/bot-42",
+  "agent_public_key_or_cert": "-----BEGIN CERTIFICATE-----\n..." (optional),
   "scope": {
     "permissions": [
       {
@@ -533,16 +536,14 @@ Response 200 OK:
 
 #### Request with PoA
 
+**Option A: Bearer Token (JWT only)**
+
+Simple but less secure - PoA token can be stolen and reused.
+
 ```http
 GET /api/customers/12345
 Host: api.example.com
-Authorization: PoA eyJ...  # PoA token
-
-# Alternative: PoA in custom header
-X-PoA-Token: eyJ...
-
-# Alternative: PoA in query parameter (not recommended)
-?poa_token=eyJ...
+Authorization: Bearer eyJ...  # PoA JWT token
 
 Response 200 OK:
 {
@@ -551,19 +552,90 @@ Response 200 OK:
   ...
 }
 
+# Gatekeeper validation:
+# 1. Verify JWT signature
+# 2. Check expiration and revocation
+# 3. Validate scope
+# 4. ✅ Allow if valid
+
 # Gatekeeper adds headers to upstream service
 X-PoA-ID: poa-550e8400-...
 X-Principal-ID: alice@example.com
-X-Agent-ID: agent-42@cs.example.com
+X-Agent-ID: spiffe://example.com/agent/cs/bot-42
 X-PoA-Validated-At: 2026-04-23T12:00:00Z
+```
 
-Response 403 Forbidden (if PoA invalid):
+**Option B: mTLS + JWT (Recommended for strong security)**
+
+Agent proves identity via certificate AND presents PoA.
+
+```http
+# TLS handshake with agent's X.509 certificate
+# Certificate contains: spiffe://example.com/agent/cs/bot-42
+
+GET /api/customers/12345
+Host: api.example.com
+Authorization: Bearer eyJ...  # PoA JWT token
+
+# Gatekeeper validation:
+# 1. mTLS validates agent certificate (from trusted CA)
+# 2. Extract agent_id from certificate
+# 3. Verify JWT signature
+# 4. CRITICAL: cert.identity == PoA.agent_id
+#    → Prevents PoA theft
+# 5. Validate scope
+# 6. ✅ Allow if all checks pass
+
+Response 200 OK
+```
+
+**Option C: DPoP (Proof-of-Possession)**
+
+Agent proves key possession without full mTLS.
+
+```http
+GET /api/customers/12345
+Host: api.example.com
+Authorization: DPoP eyJ...  # PoA JWT
+DPoP: eyJhbGc...  # Proof JWT signed by agent's private key
+
+# DPoP JWT header includes agent's public key
+# DPoP JWT payload includes hash of PoA token
+
+# Gatekeeper validation:
+# 1. Verify PoA JWT signature
+# 2. Verify DPoP JWT signature (using public key in DPoP header)
+# 3. Verify DPoP hash matches PoA token
+# 4. Verify public key corresponds to agent_id
+# 5. ✅ Allow if all checks pass
+
+Response 200 OK
+```
+
+**Error Responses**:
+
+```http
+Response 403 Forbidden (scope violation):
 {
-  "error": "forbidden",
-  "error_description": "PoA validation failed: operation not in scope",
+  "error": "insufficient_scope",
+  "error_description": "Operation not in scope",
   "poa_id": "poa-550e8400-...",
   "requested_operation": "delete",
   "allowed_operations": ["read", "update"]
+}
+
+Response 403 Forbidden (binding failure):
+{
+  "error": "identity_mismatch",
+  "error_description": "Agent certificate identity does not match PoA",
+  "cert_identity": "spiffe://example.com/agent/other/bot-99",
+  "poa_agent_id": "spiffe://example.com/agent/cs/bot-42"
+}
+
+Response 401 Unauthorized (invalid certificate):
+{
+  "error": "invalid_certificate",
+  "error_description": "Agent certificate not from trusted CA"
 }
 ```
 

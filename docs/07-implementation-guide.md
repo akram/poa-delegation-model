@@ -258,6 +258,8 @@ poa-authority/
 
 **Example: Issue PoA (Go)**:
 
+This endpoint is called by the **Principal** (not the agent) to request a PoA for an agent.
+
 ```go
 package api
 
@@ -274,7 +276,8 @@ import (
 )
 
 type IssueRequest struct {
-    AgentID       string          `json:"agent_id"`
+    AgentID       string          `json:"agent_id"` // e.g., "spiffe://example.com/agent/cs/bot-42"
+    AgentCert     string          `json:"agent_cert,omitempty"` // Agent's X.509 cert (optional)
     Scope         poa.Scope       `json:"scope"`
     Duration      string          `json:"duration"` // e.g., "30d"
     Intent        *poa.Intent     `json:"intent,omitempty"`
@@ -298,7 +301,8 @@ type IssueHandler struct {
 func (h *IssueHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
     ctx := r.Context()
     
-    // 1. Authenticate principal
+    // 1. Authenticate PRINCIPAL (user/service requesting PoA for an agent)
+    // Principal authenticates via OAuth token (humans) or mTLS (services)
     principal, err := h.authenticatePrincipal(r)
     if err != nil {
         http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -312,13 +316,21 @@ func (h *IssueHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
         return
     }
     
-    // 3. Validate scope is within principal's authority
+    // 3. Validate agent_id format (but do NOT verify agent exists)
+    // The PoA is a statement: "IF someone proves they are this agent_id, THEN they can act within scope"
+    // Agent identity will be verified when agent USES the PoA (via mTLS)
+    if err := validateAgentIDFormat(req.AgentID); err != nil {
+        http.Error(w, "Invalid agent_id format: "+err.Error(), http.StatusBadRequest)
+        return
+    }
+    
+    // 4. Validate scope is within principal's authority
     if err := h.validatePrincipalAuthority(ctx, principal, req.Scope); err != nil {
         http.Error(w, "Insufficient authority: "+err.Error(), http.StatusForbidden)
         return
     }
     
-    // 4. If sub-delegation, validate attenuation
+    // 5. If sub-delegation, validate attenuation
     if req.ParentPoAID != nil {
         parentPoA, err := h.registry.GetPoA(ctx, *req.ParentPoAID)
         if err != nil {
@@ -332,14 +344,14 @@ func (h *IssueHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
         }
     }
     
-    // 5. Parse duration
+    // 6. Parse duration
     duration, err := parseDuration(req.Duration)
     if err != nil {
         http.Error(w, "Invalid duration", http.StatusBadRequest)
         return
     }
     
-    // 6. Create PoA
+    // 7. Create PoA document
     now := time.Now()
     poaID := uuid.New()
     
@@ -356,20 +368,20 @@ func (h *IssueHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
         Status:      "active",
     }
     
-    // 7. Sign PoA (Biscuit or JWT)
+    // 8. Sign PoA (Biscuit or JWT) with PoA Authority private key
     token, err := h.signer.Sign(ctx, poaDoc)
     if err != nil {
         http.Error(w, "Failed to sign PoA", http.StatusInternalServerError)
         return
     }
     
-    // 8. Store in registry
+    // 9. Store in PoA registry
     if err := h.registry.StorePoA(ctx, poaDoc, token); err != nil {
         http.Error(w, "Failed to store PoA", http.StatusInternalServerError)
         return
     }
     
-    // 9. Return response
+    // 10. Return PoA token to PRINCIPAL (who will deliver it to agent)
     resp := IssueResponse{
         PoAID:        poaID,
         Token:        token,

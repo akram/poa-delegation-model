@@ -116,11 +116,152 @@ Duration: 30 days
 **Example**:
 ```
 Agent: customer-service-agent-42
-Identity: agent-42@cs.example.com
+Identity: spiffe://example.com/agent/cs/bot-42
+Certificate: X.509 SVID from SPIRE
 Acts for: alice@example.com
 Current Scope: Read customer records, Update order status (amount < $500)
 Sub-agents: 2 (email-responder-7, order-lookup-3)
 ```
+
+#### Agent Identity and Authentication
+
+**Core Principle**: All agents MUST have cryptographic identity based on X.509 certificates.
+
+**Identity Options**:
+
+1. **SPIFFE/SPIRE (Recommended for cloud-native deployments)**
+   ```
+   Identity: spiffe://example.com/agent/cs/bot-42
+   Certificate: X.509 SVID (SPIFFE Verifiable Identity Document)
+   Issued by: SPIRE server
+   Validity: 1 hour (auto-rotated)
+   Key: Private key on agent, public key in certificate
+   ```
+   
+   **Advantages**:
+   - Automatic certificate rotation (short-lived, reduces blast radius)
+   - Zero-touch bootstrap (workload attestation)
+   - Designed for service/agent workloads
+   - Handles thousands of agents with minimal ops burden
+   - Uses X.509 certificates under the hood
+
+2. **Traditional X.509 PKI**
+   ```
+   Identity: CN=bot-42, OU=Agents, O=Example Corp
+   Certificate: X.509 certificate
+   Issued by: Organization CA
+   Validity: 90 days - 1 year
+   Key: Private key on agent, public key in certificate
+   ```
+   
+   **Advantages**:
+   - Works with existing enterprise PKI
+   - Familiar to security teams
+   - Suitable for air-gapped or traditional environments
+   - Longer validity periods (if desired)
+
+**Agent Identity Format**:
+
+The canonical agent identity format is the **SPIFFE ID** (URI):
+```
+spiffe://<trust-domain>/agent/<organizational-path>/<agent-name>
+
+Examples:
+- spiffe://example.com/agent/customer-service/bot-42
+- spiffe://example.com/agent/workflow/payment-processor
+- spiffe://example.com/agent/personal/alice/assistant
+```
+
+Traditional X.509 Distinguished Names are also supported:
+```
+CN=bot-42, OU=customer-service, O=example.com
+```
+
+**Authentication Methods**:
+
+When agents access services, they authenticate via:
+
+1. **mTLS (Mutual TLS)** - Recommended
+   - Agent presents X.509 certificate in TLS handshake
+   - TLS handshake proves agent possesses private key
+   - Service validates certificate chain to trusted CA
+   - Agent identity extracted from certificate
+   
+2. **OAuth Client Credentials** - Alternative for simpler deployments
+   - Agent uses client_id/client_secret
+   - Not cryptographic identity (shared secret)
+   - Less secure, but easier to implement
+
+**PoA Binding to Agent Identity**:
+
+Critical security measure: PoA must be bound to agent identity
+
+```
+PoA token contains:
+  agent_id: "spiffe://example.com/agent/cs/bot-42"
+
+When agent uses PoA:
+  1. Agent presents certificate via mTLS
+  2. Gatekeeper extracts identity from certificate
+  3. Gatekeeper validates: cert.identity == PoA.agent_id
+  4. If match: Proceed with authorization
+  5. If mismatch: Reject (prevents PoA theft)
+```
+
+**Why Certificate-Based Identity?**
+
+✅ **Cryptographic proof**: Agent proves possession of private key
+✅ **No agent registry needed**: Certificate infrastructure IS the registry
+✅ **Offline verification**: Services can validate locally
+✅ **Revocation**: Certificate revocation (CRL/OCSP) or short TTL (SPIRE)
+✅ **Standards-based**: Uses existing PKI/TLS infrastructure
+✅ **mTLS support**: Perfect for service-to-service authentication
+
+**Trust Model**:
+
+```
+Root CA (or SPIRE Trust Domain)
+  ↓ signs
+Organization Agent CA
+  ↓ signs
+Agent Certificates ←── Agent Identity Verified Here
+
+Separately:
+PoA Authority
+  ↓ signs
+PoA Tokens ←── Delegation Authorization
+
+At validation:
+  Both must be valid AND bound (cert.identity == PoA.agent_id)
+```
+
+**No Agent Registry Required**:
+
+Unlike traditional IAM systems, PoA does NOT require a central agent registry:
+
+- **At PoA issuance**: Principal specifies agent_id, PoA Authority does NOT verify agent exists
+- **At PoA usage**: Agent proves identity via certificate from trusted CA
+- **Trust anchor**: The CA infrastructure (SPIRE or traditional PKI) serves as the source of truth for agent identities
+
+**Optional: Agent Pre-Approval Policies**
+
+Organizations MAY implement additional policies:
+
+```
+Option A: Certificate Issuance Policy
+  - Only approved agents receive certificates from CA
+  - CA policy controls who can become an agent
+  
+Option B: PoA Issuance Policy
+  - PoA Authority checks agent against approved list
+  - Additional application-level control
+  
+Option C: Trust CA Scope
+  - Only certificates from specific CAs are accepted
+  - E.g., only SPIRE or specific internal CA
+```
+
+These are **organizational policies**, not requirements of the core PoA protocol.
 
 ### 3. Power of Attorney (PoA) Document
 
@@ -238,7 +379,8 @@ Principal: alice@example.com
 
 1. **Issuance**:
    - Verify Principal identity
-   - Verify Agent identity
+   - Validate agent_id format (but does NOT verify agent exists)
+   - Validate scope is within Principal's authority
    - Generate PoA with cryptographic signature
    - Record PoA in registry/ledger
 
@@ -476,16 +618,21 @@ Principal requests PoA issuance:
 
 ```
 Principal (alice@example.com):
-  - Authenticates to PoA Authority
-  - Specifies Agent (agent-42@cs.example.com)
+  - Authenticates to PoA Authority (OAuth/OIDC for humans, mTLS for services)
+  - Specifies Agent ID (agent-42@cs.example.com or spiffe://example.com/agent/cs/bot-42)
+  - Optionally provides Agent's public key or certificate
   - Defines Scope (permissions, constraints)
   - Sets Duration (30 days)
   
 PoA Authority:
   - Verifies Principal identity
-  - Verifies Agent identity (agent must exist and be registered)
+  - Validates agent_id format
   - Validates Scope is within Principal's own authority
   - Generates PoA ID
+  
+Note: PoA Authority does NOT verify the agent exists at this point.
+The PoA is a statement: "IF an entity proves they are agent-42, THEN they can act within this scope."
+Agent identity is verified when the agent USES the PoA (via mTLS or other cryptographic proof).
 ```
 
 ### 2. PoA Issuance
@@ -512,10 +659,12 @@ Agent:
 
 Service validates PoA on each request:
 
+**Option A: Bearer Token (JWT only)**
 ```
-Agent → Service: Request + PoA token
+Agent → Service: Request + PoA token (Authorization: Bearer ...)
+
 Service Gatekeeper:
-  1. Verify PoA signature and certificate chain
+  1. Verify PoA JWT signature (PoA Authority public key)
   2. Check expiration (TTL)
   3. Query Local PoA Server for revocation status
   4. Validate scope: Is operation allowed?
@@ -524,6 +673,53 @@ Service Gatekeeper:
   
 If valid: Allow operation
 If invalid: Reject with error
+
+⚠️  Security Note: PoA can be stolen and reused (bearer token problem)
+```
+
+**Option B: mTLS + JWT (Recommended for strong security)**
+```
+Agent → Service: [mTLS with agent certificate] + PoA token
+
+Service Gatekeeper:
+  1. mTLS handshake validates agent certificate
+     - Certificate from trusted CA (SPIFFE/SPIRE or traditional PKI)
+     - Agent proves possession of private key (automatic in TLS)
+  
+  2. Extract agent identity from certificate
+     - SPIFFE ID: spiffe://example.com/agent/cs/bot-42
+     - Or X.509 DN: CN=bot-42, OU=Agents, O=Example
+  
+  3. Verify PoA JWT signature
+  4. Check expiration and revocation
+  
+  5. BINDING CHECK: cert.identity == PoA.agent_id
+     - Ensures PoA token belongs to this specific agent
+     - Prevents PoA theft (even if JWT stolen, attacker needs private key)
+  
+  6. Validate scope and conditions
+  7. Log validation result
+
+If all checks pass: Allow operation
+If any check fails: Reject with error
+
+✅ Secure: Token theft useless without agent's private key
+```
+
+**Option C: JWT + DPoP (Proof-of-Possession over HTTPS)**
+```
+Agent → Service: 
+  Authorization: DPoP {poa-jwt}
+  DPoP: {proof-jwt-signed-by-agent}
+
+Service Gatekeeper:
+  1. Validate PoA JWT signature
+  2. Validate DPoP proof JWT (signed by agent's private key)
+  3. Verify DPoP binds to PoA (hash matching)
+  4. Verify agent public key in DPoP matches PoA.agent_id
+  5. Validate scope and conditions
+  
+✅ Better than bearer token, works over HTTPS without mTLS
 ```
 
 ### 4. PoA Sub-Delegation
